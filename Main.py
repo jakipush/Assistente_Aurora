@@ -23,6 +23,20 @@ is_recording = False
 SAMPLE_RATE = 16000
 
 
+def find_aurora_audio_device():
+    """Cerca automaticamente VB-Audio Virtual Cable (CABLE Output) per isolare solo Aurora."""
+    if config.AUDIO_DEVICE_INDEX is not None:
+        return config.AUDIO_DEVICE_INDEX, f"Dispositivo manuale (index {config.AUDIO_DEVICE_INDEX})"
+    try:
+        devices = sd.query_devices()
+        for idx, dev in enumerate(devices):
+            if "CABLE Output" in dev["name"] and dev["max_input_channels"] > 0:
+                return idx, f"Solo Aurora ({dev['name']})"
+    except Exception:
+        pass
+    return None, "Dispositivo audio predefinito"
+
+
 def get_ivao_traffic_context():
     """Scarica i piloti vicini o sulla tua frequenza dai dati pubblici IVAO Whazzup."""
     try:
@@ -49,7 +63,7 @@ def get_ivao_traffic_context():
 def transcribe_audio_buffer(audio_data):
     """Invia l'audio registrato mentre tenevi premuto CTRL Sinistro a Groq Whisper."""
     if len(audio_data) < SAMPLE_RATE * 0.4:  # Ignora pressioni accidentali sotto 0.4s
-        ui_queue.put(("STATUS", "Pronto"))
+        ui_queue.put(("STATUS", f"Pronto | [{config.LISTEN_KEY.upper()}] Ascolta | [{config.SUGGEST_KEY.upper()}] Risposta"))
         return
 
     ui_queue.put(("STATUS", "⏳ Trascrizione messaggio..."))
@@ -76,7 +90,7 @@ def transcribe_audio_buffer(audio_data):
     except Exception as e:
         ui_queue.put(("SYSTEM", f"Errore trascrizione: {e}"))
     finally:
-        ui_queue.put(("STATUS", "Pronto"))
+        ui_queue.put(("STATUS", f"Pronto | [{config.LISTEN_KEY.upper()}] Ascolta | [{config.SUGGEST_KEY.upper()}] Risposta"))
         if os.path.exists(temp_path):
             os.remove(temp_path)
 
@@ -84,6 +98,8 @@ def transcribe_audio_buffer(audio_data):
 def ptt_listener_loop():
     """Registra solo finché il tasto CTRL Sinistro resta premuto."""
     global is_recording
+    device_idx, device_label = find_aurora_audio_device()
+    ui_queue.put(("SYSTEM", f"Sorgente audio: {device_label}"))
     ui_queue.put(("SYSTEM", f"Pronto. Tieni premuto [{config.LISTEN_KEY.upper()}] mentre parla il pilota."))
 
     while is_running:
@@ -96,22 +112,26 @@ def ptt_listener_loop():
                 if is_recording:
                     recorded_chunks.append(indata.copy())
 
-            with sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="float32",
-                device=config.AUDIO_DEVICE_INDEX,
-                callback=audio_callback
-            ):
-                while keyboard.is_pressed(config.LISTEN_KEY) and is_running:
-                    time.sleep(0.03)
+            try:
+                with sd.InputStream(
+                    samplerate=SAMPLE_RATE,
+                    channels=1,
+                    dtype="float32",
+                    device=device_idx,
+                    callback=audio_callback
+                ):
+                    while keyboard.is_pressed(config.LISTEN_KEY) and is_running:
+                        time.sleep(0.03)
+            except Exception as e:
+                ui_queue.put(("SYSTEM", f"Errore scheda audio: {e}"))
+                time.sleep(1)
 
             is_recording = False
             if recorded_chunks:
                 full_audio = np.concatenate(recorded_chunks, axis=0)
                 threading.Thread(target=transcribe_audio_buffer, args=(full_audio,), daemon=True).start()
             else:
-                ui_queue.put(("STATUS", "Pronto"))
+                ui_queue.put(("STATUS", f"Pronto | [{config.LISTEN_KEY.upper()}] Ascolta | [{config.SUGGEST_KEY.upper()}] Risposta"))
 
         time.sleep(0.05)
 
